@@ -1,0 +1,135 @@
+name: Release Log Bridge
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'fw/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/release.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and update the release even if the version tag already exists
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      build_num: ${{ steps.ver.outputs.build_num }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read package version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          build_num=$(python3 -c 'import tomllib; ma,mi,pa=map(int, tomllib.load(open("pyproject.toml","rb"))["project"]["version"].split(".")); print((ma<<20)|(mi<<10)|pa)')
+          tag="v${version}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build_num=$build_num" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "$tag" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "Release $tag already exists; skipping release upload."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Rust toolchain and llvm-objcopy
+        run: |
+          rustup target add thumbv7em-none-eabi
+          rustup component add llvm-tools
+          echo "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+
+      - name: Run unit tests
+        run: |
+          uv run --locked python -m unittest discover -s tests -v
+          (cd fw && cargo test -p log-bridge --target x86_64-unknown-linux-gnu)
+
+      - name: Build log-bridge.wp2app and Python dist
+        env:
+          BUILD_NUM: ${{ needs.meta.outputs.build_num }}
+        run: |
+          uv run --locked log-bridge build --version "$BUILD_NUM"
+          uv build --out-dir dist
+          sha256sum target/log-bridge.wp2app dist/*
+
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "$TAG"
+          fi
+          app_sha=$(sha256sum target/log-bridge.wp2app | cut -d' ' -f1)
+          script_sha=$(sha256sum scripts/install-release.py | cut -d' ' -f1)
+          whl=$(ls dist/*.whl | head -n1)
+          whl_name=$(basename "$whl")
+          whl_sha=$(sha256sum "$whl" | cut -d' ' -f1)
+          cat > notes.md <<EOF
+          **CMF Watch Pro 2 — Log Bridge \`${TAG}\`**
+
+          Standalone watch-side diagnostic app (\`log-bridge.wp2app\`) and Channel-K BLE host tool (\`wp2log\` / \`log-bridge\`) with smooth crown log scrolling, live GPS state decoding, and BLE/pairing diagnostics.
+
+          - **Assets:**
+            - \`log-bridge.wp2app\` (SHA-256: \`${app_sha}\`)
+            - \`install-release.py\` (SHA-256: \`${script_sha}\`)
+            - \`${whl_name}\` (SHA-256: \`${whl_sha}\`)
+
+          ### Quick Install
+          Download \`log-bridge.wp2app\` and \`install-release.py\` into the same folder and run:
+          \`\`\`bash
+          uv run install-release.py
+          \`\`\`
+          Or fetch the release asset and stream live logs immediately:
+          \`\`\`bash
+          uv run install-release.py --tag ${TAG} --watch
+          \`\`\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Log Bridge ${TAG}" --notes-file notes.md
+            gh release upload "$TAG" target/log-bridge.wp2app scripts/install-release.py dist/* --clobber
+          else
+            gh release create "$TAG" target/log-bridge.wp2app scripts/install-release.py dist/* \
+              --title "Log Bridge ${TAG}" \
+              --notes-file notes.md
+          fi

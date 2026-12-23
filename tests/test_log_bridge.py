@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -7,6 +8,14 @@ import unittest
 from unittest import mock
 
 from wp2log import cli, install, link, package
+
+
+def _load_install_release():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "install-release.py"
+    spec = importlib.util.spec_from_file_location("install_release", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class FakeAppSession:
@@ -118,3 +127,21 @@ class LogBridgeHostTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch("sys.stdout", out):
                 cli.main(["explain", str(p)])
             self.assertIn("GPS event #2: GPS fix (3D/standard), satellites in use=8.", out.getvalue())
+
+    def test_install_release_url_and_local_asset(self):
+        rel = _load_install_release()
+        self.assertEqual(
+            rel.release_download_url("log-bridge.wp2app", "v0.2.0"),
+            "https://github.com/ztype764/cmf-watch-log-bridge/releases/download/v0.2.0/log-bridge.wp2app",
+        )
+        self.assertEqual(
+            rel.release_download_url("log-bridge.wp2app"),
+            "https://github.com/ztype764/cmf-watch-log-bridge/releases/latest/download/log-bridge.wp2app",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pkg = tmp_path / "log-bridge.wp2app"
+            pkg.write_bytes(b"pkg")
+            self.assertEqual(rel.resolve_asset(None, "log-bridge.wp2app", search_dirs=(tmp_path,)), pkg)
+            with self.assertRaises(FileNotFoundError):
+                rel.resolve_asset(tmp_path / "missing.wp2app", "log-bridge.wp2app")
